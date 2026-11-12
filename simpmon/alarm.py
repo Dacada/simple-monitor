@@ -209,18 +209,17 @@ class EmailAlarmer(Alarmer):
         msg["Subject"] = subject
         msg.attach(MIMEText(message, "plain"))
 
-        server = smtplib.SMTP(self.server, self.port)
         try:
-            server.starttls()
-            server.login(self.sender, self.app_password)
-            server.sendmail(self.sender, self.receiver, msg.as_string())
+            with smtplib.SMTP(self.server, self.port, timeout=10) as server:
+                server.starttls()
+                server.login(self.sender, self.app_password)
+                server.sendmail(self.sender, self.receiver, msg.as_string())
+
             logger.info(f"Sent email to {self.receiver}")
         except Exception as e:
             logger.error(
                 f"Failed to send email to {self.receiver}! Error: {e}", exc_info=True
             )
-        finally:
-            server.quit()
 
 
 class AlarmManager:
