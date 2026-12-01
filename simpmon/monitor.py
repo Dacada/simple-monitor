@@ -313,88 +313,126 @@ class UptimeMonitor(Monitor):
 
 
 class DBusConnectionManager:
+    """Manage a shared system D-Bus connection."""
+
     _bus = None
+    _lock = threading.Lock()
 
-    @staticmethod
-    def get_connection() -> Any:
-        if DBusConnectionManager._bus is None:
-            DBusConnectionManager._bus = dbus.SystemBus()
-        return DBusConnectionManager._bus
+    @classmethod
+    def get_connection(cls) -> Any:
+        with cls._lock:
+            if cls._bus is None or not cls._bus.get_is_connected():
+                cls._bus = dbus.SystemBus(private=True)
 
-    @staticmethod
-    def reset_connection() -> None:
-        """Clear the cached dbus connection to force reconnection on next use."""
-        DBusConnectionManager._bus = None
+            return cls._bus
+
+    @classmethod
+    def reset_connection(cls) -> None:
+        """Invalidate the cached D-Bus connection."""
+        with cls._lock:
+            cls._bus = None
 
 
 class BaseSystemdMonitor(Monitor):
     """Base class for systemd-based monitors."""
+
+    _RETRYABLE_ERRORS = frozenset({
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "org.freedesktop.DBus.Error.Disconnected",
+        "org.freedesktop.DBus.Error.NoReply",
+    })
+
     def __init__(self, config: config.MonitorConfig):
-        self.service_name: str = getattr(config, 'service', '')
-        self.systemd_proxy: Any = None
-        self._initialize_proxy()
+        self.service_name: str = getattr(config, "service", "")
+
+        if not self.service_name.endswith(".service"):
+            self.service_name += ".service"
+
         super().__init__(config)
 
-    def _initialize_proxy(self) -> None:
+    def _get_unit_properties(self) -> Any:
         bus = DBusConnectionManager.get_connection()
+
         systemd_object = bus.get_object(
-            "org.freedesktop.systemd1", "/org/freedesktop/systemd1"
-        )
-        self.systemd_proxy = dbus.Interface(
-            systemd_object, dbus_interface="org.freedesktop.systemd1.Manager"
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
         )
 
-    def _get_unit_properties(self, unit_name: str) -> Any:
-        """Get dbus interface for unit properties."""
-        unit = self.systemd_proxy.GetUnit(unit_name)
-        unit_object = DBusConnectionManager.get_connection().get_object(
-            "org.freedesktop.systemd1", str(unit)
+        manager = dbus.Interface(
+            systemd_object,
+            dbus_interface="org.freedesktop.systemd1.Manager",
         )
+
+        unit = manager.LoadUnit(self.service_name)
+
+        unit_object = bus.get_object(
+            "org.freedesktop.systemd1",
+            str(unit),
+        )
+
         return dbus.Interface(
-            unit_object, dbus_interface="org.freedesktop.DBus.Properties"
+            unit_object,
+            dbus_interface="org.freedesktop.DBus.Properties",
         )
+
+    def _query_with_retry(self, query):
+        for attempt in range(2):
+            try:
+                properties = self._get_unit_properties()
+                return query(properties)
+
+            except dbus.DBusException as e:
+                if (
+                    attempt == 1
+                    or e.get_dbus_name() not in self._RETRYABLE_ERRORS
+                ):
+                    raise
+
+                logger.warning(
+                    "D-Bus error querying '%s': %s. Retrying.",
+                    self.service_name,
+                    e,
+                )
+
+                if e.get_dbus_name() == (
+                    "org.freedesktop.DBus.Error.Disconnected"
+                ):
+                    DBusConnectionManager.reset_connection()
 
 
 class SystemdMonitor(BaseSystemdMonitor):
-    def __init__(self, config: config.SystemdMonitorConfig):
-        super().__init__(config)
+    """Monitor the current state of a systemd service."""
 
-    def _query_service_state(self) -> float:
-        """Query the service state via dbus."""
-        unit_name = f"{self.service_name}.service"
-        unit_properties = self._get_unit_properties(unit_name)
-
-        active_state = unit_properties.Get(
-            "org.freedesktop.systemd1.Unit", "ActiveState"
-        )
-        if active_state == "active":
-            return 0
-        elif active_state == "inactive":
-            return 1
-        elif active_state == "failed":
-            return 2
-        raise TypeError(f"Unexpected service state: {active_state}")
+    _STATE_MAP = {
+        "active": 0.0,
+        "inactive": 1.0,
+        "failed": 2.0,
+        "activating": 3.0,
+        "deactivating": 3.0,
+        "reloading": 3.0,
+        "maintenance": 3.0,
+        "refreshing": 3.0,
+    }
 
     def get_datapoint(self, must_exit: threading.Event) -> float:
         try:
-            return self._query_service_state()
-        except dbus.DBusException as e:
-            # dbus connection may have gone stale. Log it, reset the cached connection,
-            # reinitialize the proxy, and retry once.
-            logger.warning(
-                f"DBus error querying service '{self.service_name}': {e}. "
-                f"Attempting to reconnect and retry."
-            )
-            DBusConnectionManager.reset_connection()
-            self._initialize_proxy()
-            try:
-                return self._query_service_state()
-            except dbus.DBusException as retry_error:
-                logger.error(
-                    f"Retry failed for service '{self.service_name}': {retry_error}. "
-                    f"Assuming service is stopped."
+            active_state = self._query_with_retry(
+                lambda properties: properties.Get(
+                    "org.freedesktop.systemd1.Unit",
+                    "ActiveState",
                 )
-                return 1
+            )
+
+            return self._STATE_MAP.get(str(active_state), 4.0)
+
+        except dbus.DBusException as e:
+            logger.error(
+                "Error retrieving status for service '%s': %s",
+                self.service_name,
+                e,
+            )
+            return 4.0
 
     @property
     def unit(self) -> str:
@@ -402,40 +440,36 @@ class SystemdMonitor(BaseSystemdMonitor):
 
 
 class SystemdOneshotMonitor(BaseSystemdMonitor):
+    """Monitor the result and age of a oneshot service."""
+
     def __init__(self, config: config.SystemdOneshotMonitorConfig):
         self.fail_on_failure = config.fail_on_failure
         super().__init__(config)
 
     def get_datapoint(self, must_exit: threading.Event) -> float:
         try:
-            if self.service_name.endswith(".service"):
-                unit_name = self.service_name
-            else:
-                unit_name = f"{self.service_name}.service"
-            unit_properties = self._get_unit_properties(unit_name)
-
-            result = unit_properties.Get(
-                "org.freedesktop.systemd1.Service", "Result"
+            properties = self._query_with_retry(
+                lambda properties: properties.GetAll(
+                    "org.freedesktop.systemd1.Service"
+                )
             )
 
-            exit_timestamp = unit_properties.Get(
-                "org.freedesktop.systemd1.Service", "ExecMainExitTimestamp"
-            )
-
-            if exit_timestamp == 0:
-                return 999999999.0
-
-            exit_time = datetime.datetime.fromtimestamp(exit_timestamp / 1_000_000)
-            age_seconds = (datetime.datetime.now() - exit_time).total_seconds()
+            result = properties["Result"]
+            exit_timestamp = properties["ExecMainExitTimestamp"]
 
             if self.fail_on_failure and result != "success":
                 return -1.0
 
-            return age_seconds
+            if exit_timestamp == 0:
+                return 999999999.0
+
+            return time.time() - exit_timestamp / 1_000_000
 
         except dbus.DBusException as e:
             logger.error(
-                f"Error retrieving status for oneshot service '{self.service_name}': {e}"
+                "Error retrieving status for oneshot service '%s': %s",
+                self.service_name,
+                e,
             )
             return 555555555.0
 
